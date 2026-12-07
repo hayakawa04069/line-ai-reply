@@ -4,6 +4,19 @@ import { pathToFileURL } from 'node:url';
 
 const FALLBACK = '申し訳ありません。現在回答できません。少し時間をおいて再度お試しください。';
 
+const KARTE_WEBHOOK = 'https://nfnkmizfpwwjqixkkkwu.supabase.co/functions/v1/karte-line-v09?webhook=1';
+const KARTE_CODE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+function belongsToKarte(event) {
+  if (event?.source?.type !== 'user' || event.mode === 'standby') return false;
+  if (event.type === 'unfollow') return true;
+  if (event.type !== 'message' || event.message?.type !== 'text' ||
+      typeof event.message.text !== 'string') return false;
+  const [command, code, ...extra] = event.message.text.trim().split(/\s+/);
+  if (!code) return command === '配信停止' || command === '紹介特典';
+  return extra.length === 0 && KARTE_CODE.test(code) && (command === '案内に同意' || command === '紹介');
+}
+
 export function validSignature(body, signature, secret) {
   if (typeof signature !== 'string' || !secret) return false;
   const expected = createHmac('sha256', secret).update(body).digest('base64');
@@ -75,7 +88,23 @@ export function createServer(config, fetchImpl = fetch) {
       try { data = JSON.parse(body.toString('utf8')); }
       catch { return send(400, 'Invalid JSON'); }
       if (!Array.isArray(data.events)) return send(400, 'Invalid events');
-      await Promise.all(data.events.map(reply));
+      const karteEvents = config.karteEnabled ? data.events.filter(belongsToKarte) : [];
+      const ordinary = config.karteEnabled ? data.events.filter(event => !belongsToKarte(event)) : data.events;
+      const ownReplies = Promise.all(ordinary.map(reply));
+      if (karteEvents.length) {
+        const payload = JSON.stringify({ destination: data.destination, events: karteEvents });
+        const signature = createHmac('sha256', config.lineSecret).update(payload).digest('base64');
+        await Promise.all([ownReplies, fetchImpl(KARTE_WEBHOOK, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Line-Signature': signature },
+          body: payload,
+          signal: AbortSignal.timeout(20000),
+        }).then(response => {
+          if (!response.ok) throw new Error('Karte webhook failed');
+        })]);
+      } else {
+        await ownReplies;
+      }
       send(200, 'OK');
     } catch {
       console.error('Webhook処理に失敗しました。LINEの接続・トークンを確認してください。');
@@ -97,5 +126,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     lineToken: process.env.LINE_CHANNEL_ACCESS_TOKEN,
     openaiKey: process.env.OPENAI_API_KEY,
     model: process.env.OPENAI_MODEL,
+    karteEnabled: process.env.KARTE_WEBHOOK_ENABLED === '1',
   }).listen(port, '0.0.0.0', () => console.log(`Server started on port ${port}`));
 }
