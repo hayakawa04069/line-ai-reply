@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { createServer } from './server.js';
 
-async function setup(t, fetchImpl) {
-  const server = createServer({ lineSecret: 'test-secret', lineToken: 'test-line', openaiKey: 'test-openai' }, fetchImpl);
+async function setup(t, fetchImpl, config = {}) {
+  const server = createServer({ lineSecret: 'test-secret', lineToken: 'test-line', openaiKey: 'test-openai', ...config }, fetchImpl);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -78,4 +78,26 @@ test('redelivery and non-message events are ignored', async t => {
 test('LINE API failure returns HTTP 500', async t => {
   const app = await setup(t, async () => new Response('{}', { status: 401 }));
   assert.equal((await app.send([{ ...event, message: { type: 'image' } }])).status, 500);
+});
+
+test('separates normal replies and signed Karte events in the same delivery', async t => {
+  const source = {type:'user', userId:'fixture'};
+  const optout = {...event, source, message:{type:'text',text:'配信停止'}};
+  const unfollow = {type:'unfollow',source};
+  const requests = [];
+  const app = await setup(t, async (url, options) => {
+    requests.push(url);
+    if (url.startsWith('https://nfnkmizfpwwjqixkkkwu.supabase.co/')) {
+      assert.deepEqual(JSON.parse(options.body).events, [optout,unfollow]);
+      assert.equal(options.headers['X-Line-Signature'],
+        createHmac('sha256','test-secret').update(options.body).digest('base64'));
+    } else if (url.includes('openai.com')) {
+      assert.equal(JSON.parse(options.body).input,'こんにちは');
+    }
+    return new Response('{}');
+  },{karteEnabled:true});
+  assert.equal((await app.send([event,optout,unfollow],false)).status,401);
+  assert.deepEqual(requests,[]);
+  assert.equal((await app.send([event,optout,unfollow])).status,200);
+  assert.equal(requests.length,3);
 });
